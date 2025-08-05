@@ -12,21 +12,7 @@ class ConvolutionalNetwork(BaseModel):
                  activation: str = 'relu', use_batchnorm: bool = True,
                  dropout_rates: list = [0.25, 0.5], regularization: str = None,
                  reg_strength: float = 0.01, use_spatial_attention: bool = False):
-        """
-        增强版卷积神经网络，集成多种池化、正则化和注意力机制
-        :param input_shape: 输入形状 (height, width, channels)
-        :param num_classes: 类别数量
-        :param filters: 卷积层滤波器数量列表
-        :param kernel_sizes: 卷积核大小列表
-        :param pool_sizes: 池化层大小列表
-        :param pool_types: 池化类型列表，每个元素可以是'max', 'avg', 'global_max', 'global_avg', 'stochastic'
-        :param activation: 激活函数
-        :param use_batchnorm: 是否使用批归一化
-        :param dropout_rates: Dropout比率列表
-        :param regularization: 正则化类型，'l1', 'l2' 或 None
-        :param reg_strength: 正则化强度
-        :param use_spatial_attention: 是否使用空间注意力机制
-        """
+        """增强版卷积神经网络，集成多种池化、正则化和注意力机制"""
         self.input_shape = input_shape
         self.num_classes = num_classes
         self.filters = filters
@@ -56,7 +42,7 @@ class ConvolutionalNetwork(BaseModel):
         self.batchnorm_layers = [BatchNormalization()
                                  for _ in range(self.num_conv_layers)] if use_batchnorm else None
 
-        # 注意力机制 - 修复：初始化时确保参数形状正确
+        # 注意力机制
         self.use_spatial_attention = use_spatial_attention
         self.attention_layers = [SpatialAttention()
                                  for _ in range(self.num_conv_layers)] if use_spatial_attention else None
@@ -129,7 +115,7 @@ class ConvolutionalNetwork(BaseModel):
         return z
 
     def forward(self, x: np.ndarray, training: bool = True) -> np.ndarray:
-        """前向传播"""
+        """前向传播（严格记录各层输出形状）"""
         self.cache['x'] = x
         a_prev = x
 
@@ -137,34 +123,36 @@ class ConvolutionalNetwork(BaseModel):
         for i in range(self.num_conv_layers):
             # 卷积
             z = self._conv2d(a_prev, self.parameters[f'W{i + 1}'], self.parameters[f'b{i + 1}'])
-            self.cache[f'z{i + 1}'] = z
+            self.cache[f'z{i + 1}'] = z  # 形状: (m, conv_h, conv_w, filters[i])
 
             # 批归一化
             if self.use_batchnorm:
                 z = self.batchnorm_layers[i].forward(z, training)
-                self.cache[f'z_bn{i + 1}'] = z
+                self.cache[f'z_bn{i + 1}'] = z  # 形状不变
 
             # 激活
             if self.activation == 'relu':
                 a = np.maximum(0, z)
             else:
                 a = 1 / (1 + np.exp(-z))  # sigmoid
-            self.cache[f'a{i + 1}'] = a
+            self.cache[f'a{i + 1}'] = a  # 形状不变
 
             # 空间注意力
             if self.use_spatial_attention:
                 a = self.attention_layers[i].forward(a)
-                self.cache[f'a_attn{i + 1}'] = a
+                self.cache[f'a_attn{i + 1}'] = a  # 形状不变
 
             # 池化
             a_pool = self.pool_layers[i].forward(a, training)
-            self.cache[f'a_pool{i + 1}'] = a_pool
-            a_prev = a_pool
+            self.cache[f'a_pool{i + 1}'] = a_pool  # 形状: (m, pool_h, pool_w, filters[i])
 
-            # Dropout
+            # Dropout（不改变形状，仅随机丢弃）
             if i < len(self.dropout_layers) and self.dropout_rates[i] > 0:
-                a_prev = self.dropout_layers[i].forward(a_prev, training)
-                self.cache[f'a_drop{i + 1}'] = a_prev
+                a_drop = self.dropout_layers[i].forward(a_pool, training)
+                self.cache[f'a_drop{i + 1}'] = a_drop  # 形状与a_pool相同
+                a_prev = a_drop
+            else:
+                a_prev = a_pool
 
         # 展平
         m = a_prev.shape[0]
@@ -194,7 +182,7 @@ class ConvolutionalNetwork(BaseModel):
         return loss
 
     def backward(self, x: np.ndarray, y: np.ndarray, learning_rate: float) -> None:
-        """反向传播"""
+        """反向传播（严格保证与前向传播顺序相反）"""
         m = x.shape[0]
         y = y.reshape(-1, self.num_classes)
 
@@ -210,76 +198,83 @@ class ConvolutionalNetwork(BaseModel):
             dW_fc += self.regularizer.compute_gradient(self.parameters['W_fc'], 'W_fc')
 
         # 反向展平
+        a_prev = self.cache[f'a_pool{self.num_conv_layers}']
+        # 检查是否有最后一层的Dropout
+        if (self.num_conv_layers - 1) < len(self.dropout_layers) and self.dropout_layers[
+            self.num_conv_layers - 1].rate > 0:
+            a_prev = self.cache[f'a_drop{self.num_conv_layers}']
+
+        # 关键修复1：展平梯度的形状必须与最后一层输出形状匹配
         da_flat = np.dot(dz_fc, self.parameters['W_fc'].T)
-        a_pool_last = self.cache[f'a_pool{self.num_conv_layers}']
-        if len(self.dropout_layers) > 0 and self.dropout_layers[-1].rate > 0:
-            a_pool_last = self.cache[f'a_drop{self.num_conv_layers}']
-            da_flat = self.dropout_layers[-1].backward(da_flat.reshape(a_pool_last.shape)).reshape(da_flat.shape)
+        da_prev = da_flat.reshape(a_prev.shape)  # 从展平形状恢复为最后一层输出形状
 
-        da_prev = da_flat.reshape(a_pool_last.shape)
-
-        # 卷积层反向传播
+        # 卷积层反向传播（严格从最后一层向前迭代）
         for i in range(self.num_conv_layers, 0, -1):
-            # 池化层反向
-            a_pool = self.cache[f'a_pool{i}']
-            da_pool = self.pool_layers[i - 1].backward(da_prev)
+            # 关键修复2：反向顺序必须与前向相反：Dropout → 池化 → 注意力 → 激活 → 批归一化 → 卷积
 
-            # Dropout反向
+            # 1. Dropout反向（如果有）
             if (i - 1) < len(self.dropout_layers) and self.dropout_layers[i - 1].rate > 0:
                 a_drop = self.cache[f'a_drop{i}']
-                da_pool = self.dropout_layers[i - 1].backward(da_pool.reshape(a_drop.shape))
+                # 验证形状匹配后再reshape
+                if da_prev.size != a_drop.size:
+                    raise ValueError(
+                        f"Dropout反向形状不匹配：梯度大小 {da_prev.size} vs 前向输出大小 {a_drop.size}（第{i}层）")
+                da_drop = self.dropout_layers[i - 1].backward(da_prev.reshape(a_drop.shape))
+            else:
+                da_drop = da_prev  # 无Dropout时直接传递
 
-            # 注意力机制反向 - 修复：确保梯度形状与参数匹配
+            # 2. 池化层反向
+            a_pool = self.cache[f'a_pool{i}']
+            # 验证池化层输入输出形状
+            if da_drop.shape != a_pool.shape:
+                raise ValueError(f"池化反向形状不匹配：梯度形状 {da_drop.shape} vs 前向输出形状 {a_pool.shape}（第{i}层）")
+            da_pool = self.pool_layers[i - 1].backward(da_drop)
+
+            # 3. 注意力机制反向
             if self.use_spatial_attention:
                 a_attn = self.cache[f'a_attn{i}']
-                attn_grads, da_pool = self.attention_layers[i - 1].backward(da_pool)
+                attn_grads, da_attn = self.attention_layers[i - 1].backward(da_pool)
                 # 更新注意力参数
                 for param_name, grad in attn_grads.items():
-                    # 调整梯度形状以匹配参数形状
-                    param_shape = self.attention_layers[i - 1].parameters[param_name].shape
-                    if grad.shape != param_shape:
-                        # 对于偏置，去除多余的维度
-                        grad = np.squeeze(grad, axis=3) if param_name == 'b' else grad
                     self.attention_layers[i - 1].parameters[param_name] -= learning_rate * grad
+                da_pool = da_attn
 
-            # 激活函数反向
+            # 4. 激活函数反向
             a = self.cache[f'a{i}']
             if self.activation == 'relu':
                 dz = da_pool * (a > 0)
             else:
-                s = a  # 对于sigmoid，a就是sigmoid(z)
+                s = a  # sigmoid激活
                 dz = da_pool * s * (1 - s)
 
-            # 批归一化反向
+            # 5. 批归一化反向
             if self.use_batchnorm:
                 dz = self.batchnorm_layers[i - 1].backward(dz)
-                # 更新批归一化参数
                 self.batchnorm_layers[i - 1].update_parameters(learning_rate)
 
-            # 卷积层梯度
-            a_prev = self.cache[f'a{i - 1}'] if i > 1 else self.cache['x']
+            # 6. 卷积层梯度计算
+            a_prev_layer = self.cache[f'a{i - 1}'] if i > 1 else self.cache['x']
             dW = np.zeros_like(self.parameters[f'W{i}'])
             db = np.sum(dz, axis=(0, 1, 2), keepdims=True)
 
-            # 计算权重梯度
+            # 计算权重梯度（使用einsum确保维度匹配）
             k_h, k_w = self.kernel_sizes[i - 1]
-            x_pad = np.pad(a_prev, ((0, 0), (1, 1), (1, 1), (0, 0)), mode='constant')
+            x_pad = np.pad(a_prev_layer, ((0, 0), (1, 1), (1, 1), (0, 0)), mode='constant')
             for j in range(dz.shape[1]):
                 for k in range(dz.shape[2]):
                     x_slice = x_pad[:, j:j + k_h, k:k + k_w, :]
-                    dz_slice = dz[:, i, j, :][:, np.newaxis, np.newaxis, np.newaxis, :]
-                    dW += np.sum(x_slice[:, :, :, :, np.newaxis] * dz_slice, axis=0)
+                    dz_slice = dz[:, j, k, :][:, np.newaxis, np.newaxis, :]  # 扩展维度以匹配
+                    dW += np.einsum('mijk, mil -> kjil', x_slice, dz_slice)  # 爱因斯坦求和确保维度正确
 
             dW /= m
-
             # 添加正则化梯度
             if self.regularizer:
                 dW += self.regularizer.compute_gradient(self.parameters[f'W{i}'], f'W{i}')
 
-            # 计算前一层的梯度
+            # 7. 计算前一层的梯度
             da_prev = self._conv_backward(dz, self.parameters[f'W{i}'])
 
-            # 更新卷积层参数
+            # 8. 更新卷积层参数
             self.parameters[f'W{i}'] -= learning_rate * dW
             self.parameters[f'b{i}'] -= learning_rate * db
 
@@ -288,21 +283,31 @@ class ConvolutionalNetwork(BaseModel):
         self.parameters['b_fc'] -= learning_rate * db_fc
 
     def _conv_backward(self, dz: np.ndarray, W: np.ndarray) -> np.ndarray:
-        """卷积反向传播辅助函数"""
+        """卷积反向传播辅助函数（修复维度匹配）"""
         m, h, w, f = dz.shape
         k_h, k_w, c, _ = W.shape
 
+        # 初始化前一层梯度
         da_prev = np.zeros((m, h + k_h - 1, w + k_w - 1, c))
         W_rot = np.rot90(W, 2, axes=(0, 1))  # 旋转180度
 
         for i in range(h):
             for j in range(w):
-                for k in range(c):
-                    dz_slice = dz[:, i, j, :][:, np.newaxis, np.newaxis, :]
-                    da_prev[:, i:i + k_h, j:j + k_w, k] += np.sum(
-                        W_rot[:, :, k, :] * dz_slice, axis=3)
+                # 计算当前位置在输入上的投影区域
+                i_start, i_end = i, i + k_h
+                j_start, j_end = j, j + k_w
 
-        # 移除填充
+                for channel in range(c):
+                    # 关键修复：扩展dz维度以匹配卷积核的空间维度
+                    dz_slice = dz[:, i, j, :][:, np.newaxis, np.newaxis, :]  # 形状: (m, 1, 1, f)
+                    # W_rot形状: (k_h, k_w, c, f)，取当前通道后为 (k_h, k_w, f)
+                    # 广播相乘后形状: (m, k_h, k_w, f)，沿输出通道求和得到 (m, k_h, k_w)
+                    da_prev[:, i_start:i_end, j_start:j_end, channel] += np.sum(
+                        W_rot[:, :, channel, :] * dz_slice,
+                        axis=3
+                    )
+
+        # 移除填充（与前向传播的pad=1对应）
         return da_prev[:, 1:-1, 1:-1, :]
 
     @property
