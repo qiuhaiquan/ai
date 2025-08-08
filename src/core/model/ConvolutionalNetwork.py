@@ -236,6 +236,12 @@ class ConvolutionalNetwork(BaseModel):
                 attn_grads, da_attn = self.attention_layers[i - 1].backward(da_pool)
                 # 更新注意力参数
                 for param_name, grad in attn_grads.items():
+                    param = self.attention_layers[i - 1].parameters[param_name]
+                    # 强制对齐维度：若梯度多1维（如batch维度），挤压；若少1维，扩展
+                    if grad.ndim == param.ndim + 1 and np.all(grad.shape[-1:] == (1,)):
+                        grad = grad.squeeze(-1)
+                    elif grad.ndim == param.ndim - 1:
+                        grad = grad[..., np.newaxis]  # 扩展最后一维
                     self.attention_layers[i - 1].parameters[param_name] -= learning_rate * grad
                 da_pool = da_attn
 
@@ -257,14 +263,15 @@ class ConvolutionalNetwork(BaseModel):
             dW = np.zeros_like(self.parameters[f'W{i}'])
             db = np.sum(dz, axis=(0, 1, 2), keepdims=True)
 
-            # 计算权重梯度（使用einsum确保维度匹配）
+            # 计算权重梯度（修复einsum维度匹配）
             k_h, k_w = self.kernel_sizes[i - 1]
             x_pad = np.pad(a_prev_layer, ((0, 0), (1, 1), (1, 1), (0, 0)), mode='constant')
             for j in range(dz.shape[1]):
                 for k in range(dz.shape[2]):
-                    x_slice = x_pad[:, j:j + k_h, k:k + k_w, :]
-                    dz_slice = dz[:, j, k, :][:, np.newaxis, np.newaxis, :]  # 扩展维度以匹配
-                    dW += np.einsum('mijk, mil -> kjil', x_slice, dz_slice)  # 爱因斯坦求和确保维度正确
+                    x_slice = x_pad[:, j:j + k_h, k:k + k_w, :]  # 形状: (batch, kh, kw, in_channels)
+                    dz_slice = dz[:, j, k, :][:, np.newaxis, np.newaxis, :]  # 形状: (batch, 1, 1, out_channels)
+                    # 明确维度对应：batch(b), kh(k), kw(h), in_channels(c) ; batch(b), 1(1), 1(1), out_channels(f) → kh(k), kw(h), in_channels(c), out_channels(f)
+                    dW += np.einsum('bkhc, bxyf -> khcf', x_slice, dz_slice)
 
             dW /= m
             # 添加正则化梯度

@@ -1,5 +1,6 @@
 from src.core.ai_main import ModelFactory
 import numpy as np
+from tensorflow.keras.datasets import mnist
 
 def main():
     # 1. 卷积神经网络示例（带注意力和正则化）
@@ -48,7 +49,7 @@ def main():
     
     # 3. 简单训练循环示例
     print("\n开始简单训练演示...")
-    for epoch in range(3):
+    for epoch in range(100):
         # CNN训练步骤
         cnn_forward = cnn.forward(cnn_input, training=True)
         cnn_labels = np.eye(10)[np.random.randint(0, 10, size=32)]  # 随机标签
@@ -56,7 +57,7 @@ def main():
         cnn.backward(cnn_input, cnn_labels, learning_rate=0.001)
         
         # RNN训练步骤
-        rnn_forward, _, _ = rnn.forward(rnn_input, training=True)
+        rnn_forward, _, _ = rnn.forward(rnn_input)
         rnn_labels = np.eye(20)[np.random.randint(0, 20, size=(10, 32))]  # 随机标签
         rnn_loss = rnn.compute_loss(rnn_forward, rnn_labels)
         rnn.backward(rnn_input, rnn_labels, learning_rate=0.001)
